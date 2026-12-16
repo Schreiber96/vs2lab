@@ -1,8 +1,9 @@
 import logging
 import random
 import time
+import threading
 
-from constMutex import ENTER, RELEASE, ALLOW, ACTIVE
+from constMutex import ENTER, RELEASE, ALLOW, ACTIVE, PING, ALIVE
 
 
 class Process:
@@ -44,6 +45,8 @@ class Process:
         self.process_id = self.channel.join('proc')  # Find out who you are
         self.all_processes: list = []  # All procs in the proc group
         self.other_processes: list = []  # Needed to multicast to others
+        self.dead_processes: list = []
+        self.pinging_active: bool = False
         self.queue = []  # The request queue list
         self.clock = 0  # The current logical clock
         self.peer_name = 'unassigned'  # The original peer name
@@ -69,7 +72,7 @@ class Process:
                 del (self.queue[0])
                 if len(self.queue) == 0:
                     break
-
+    
     def __request_to_enter(self):
         self.clock = self.clock + 1  # Increment clock value
         request_msg = (self.clock, self.process_id, ENTER)
@@ -116,6 +119,8 @@ class Process:
                 self.__mapid(),
                 "ENTER" if msg[2] == ENTER
                 else "ALLOW" if msg[2] == ALLOW
+                else "PING" if msg[2] == PING 
+                else "ALIVE" if msg[2] == ALIVE 
                 else "RELEASE", self.__mapid(msg[1])))
 
             if msg[2] == ENTER:
@@ -128,6 +133,15 @@ class Process:
                 # assure release requester indeed has access (his ENTER is first in queue)
                 assert self.queue[0][1] == msg[1] and self.queue[0][2] == ENTER, 'State error: inconsistent remote RELEASE'
                 del (self.queue[0])  # Just remove first message
+            elif msg[2] == PING:
+                msg_ret = (self.clock, self.process_id, ALIVE)
+                self.channel.send_to([msg[1]], msg_ret)
+            elif msg[2] == ALIVE:
+                proc = _receive[0]
+                if proc in self.dead_processes:
+                    self.dead_processes.remove(proc)
+                    self.logger.info("({}) ALIVE received from {}"
+                                     .format(self.process_id, proc))
 
             self.__cleanup_queue()  # Finally sort and cleanup the queue
         else:
@@ -137,6 +151,8 @@ class Process:
                                         'Clock '+str(msg[0]),
                                         self.__mapid(msg[1]),
                                         msg[2]), self.queue))))
+            if len(self.queue) > 0 and not self.pinging_active:
+                self.send_ping_and_wait()
 
     def init(self, peer_name, peer_type):
         self.channel.bind(self.process_id)
@@ -185,3 +201,33 @@ class Process:
             # Occasionally receive and serve messages of other processes
             if random.choice([True, False]):
                 self.__receive()
+
+    def send_ping_and_wait(self):
+        self.pinging_active = True
+        self.dead_processes = self.other_processes.copy()
+        msg = (self.clock, self.process_id, PING)
+        self.channel.send_to(self.other_processes, msg)
+        t = threading.Thread(target=self.bury, daemon=True)
+        t.start()
+
+    def bury(self):
+        time.sleep(5)
+        dead_list = self.dead_processes
+        if dead_list:
+            self.logger.info("({}) removing the following processes {}"
+                                .format(self.process_id, dead_list))
+
+        for i in dead_list:
+            self.other_processes.remove(i)
+            self.all_processes.remove(i)
+            self.cleanup_queue_of_dead(i)
+
+        self.dead_processes.clear()
+        self.pinging_active = False
+
+    def cleanup_queue_of_dead(self, proc):
+        if len(self.queue) > 0:
+            self.queue.sort()
+            for i in range(len(self.queue) -1, -1, -1):
+                if self.queue[i][1] == proc:
+                    del (self.queue[i])
